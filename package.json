@@ -2,12 +2,13 @@
   "name": "campfire-cards",
   "version": "1.0.0",
   "private": true,
-  "description": "Nightly card generator for campfire.raisedcurious.com",
+  "description": "Review-only draft generator for Campfire",
   "scripts": {
     "cards": "node scripts/campfire.js",
-    "cards:dry": "node scripts/campfire.js --dry-run"
+    "cards:dry": "node scripts/campfire.js --dry-run",
+    "test": "node --test tests/draft-workflow.test.cjs"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.119.0"
+    "@anthropic-ai/sdk": "0.119.0"
   }
 }

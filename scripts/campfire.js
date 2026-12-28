@@ -1,29 +1,13 @@
 #!/usr/bin/env node
-/* ══════════════════════════════════════════════════════════════════════════
-   Campfire — nightly card pipeline.
-
-   Appends a few new cards to data/campfire-cards.json each night. The base
-   265+ deck lives embedded in index.html; this file is the optional add-on
-   the page merges on load (and silently ignores if it is missing or broken).
-
-   HARD RULES this script is built around:
-     1. data/campfire-cards.json is APPEND-ONLY. Existing entries, level
-        arrays, and the _readme are never rewritten or reordered. A malformed
-        file aborts the run rather than being regenerated.
-     2. The youngest-player age gate is a safety feature. Every level has a
-        fixed set of legal `min` ages (ALLOWED below). It is enforced twice:
-        in the JSON schema sent to the model, and again on the way back.
-        Embers is adults-only and can never emit anything but 18.
-
-   Usage:  node scripts/campfire.js [--dry-run] [--level=roast]
-           --dry-run  plan the run and print it; no API call, no file writes.
-   ══════════════════════════════════════════════════════════════════════════ */
-
+/* Campfire reviewed draft generator.
+   Reads the published deck for duplicate checks. Never mutates the deck,
+   commits source, or publishes. Output is an untrusted review-only artifact. */
 const fs = require('fs');
 const path = require('path');
 
 const CARDS_PATH = path.join('data', 'campfire-cards.json');
 const DECK_PATH = 'index.html';
+const OUTPUT_PATH = path.join('review-output', 'campfire-draft.json');
 const CARDS_PER_RUN = 3;
 const MODEL = 'claude-opus-5';
 
@@ -71,6 +55,7 @@ const HOUSE_STYLE = [
   'One sentence per card. No preamble, no title, no quotation marks around it.',
   'Second person, addressed to the table. Warm, direct, specific. Never corporate, salesy, or preachy.',
   'No emoji, no exclamation marks, no stage directions in brackets.',
+  'Never request physical danger, ingestion challenges, private disclosures, humiliation, bullying, unsafe dares, or medical advice. Every activity is optional.',
   'Write for the youngest age you assign it to: a card marked 4 has to make sense to a four year old with no reading required.'
 ].join('\n');
 
@@ -102,9 +87,9 @@ function existingQuestions(cards) {
    not (abort rather than clobber someone's hand edit). */
 function readCards() {
   if (!fs.existsSync(CARDS_PATH)) {
-    log(`${CARDS_PATH} not found — creating it.`);
+    log(`${CARDS_PATH} not found — using an in-memory empty baseline.`);
     const skeleton = {
-      _readme: 'Optional additions to the Campfire deck. Written by scripts/campfire.js on the nightly cron. Safe to delete, empty, or break — the page falls back to the base deck silently. Schema: each level array holds {min, q}.',
+      _readme: 'Optional additions to the Campfire deck. Approved additions only; reviewed separately before publication. Safe to delete, empty, or break — the page falls back to the base deck silently. Schema: each level array holds {min, q}.',
       _updated: null
     };
     for (const key of Object.keys(LEVELS)) skeleton[key] = [];
@@ -116,6 +101,7 @@ function readCards() {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('top level is not an object');
     }
+    for (const key of Object.keys(LEVELS)) if (parsed[key] !== undefined && !Array.isArray(parsed[key])) throw new Error('invalid level array: '+key);
     return parsed;
   } catch (e) {
     throw new Error(`${CARDS_PATH} is malformed (${e.message}). Refusing to overwrite it — fix or delete the file and re-run.`);
@@ -190,16 +176,18 @@ ${avoid.map(q => `- ${q}`).join('\n')}`
    it runs anyway because the age gate is the one thing that must not slip. */
 function validate(proposed, level, existing) {
   const cfg = LEVELS[level];
+  if (!cfg || !Array.isArray(proposed)) throw new Error('Invalid draft response');
   const kept = [];
   const batch = new Set();
   for (const card of proposed) {
     const q = typeof card?.q === 'string' ? card.q.trim() : '';
-    const min = Number(card?.min);
-    if (!q) { log('  ✗ dropped: empty question'); continue; }
-    if (!cfg.mins.includes(min)) { log(`  ✗ dropped (min ${card?.min} not legal for ${level}): ${q}`); continue; }
-    if (level === 'embers' && min !== 18) { log(`  ✗ dropped (embers must be 18): ${q}`); continue; }
+    const min = card?.min;
+    if (!q || q.length > 320 || /[\x00-\x1f\x7f]/.test(q) || !norm(q)) { log('Dropped: invalid question shape'); continue; }
+    if (!card || Object.keys(card).some(k=>!['min','q'].includes(k))) { log('Dropped: invalid card schema'); continue; }
+    if (!cfg.mins.includes(min)) { log('Dropped: illegal age'); continue; }
+    if (level === 'embers' && min !== 18) { log('Dropped: illegal adults-only age'); continue; }
     const key = norm(q);
-    if (existing.has(key) || batch.has(key)) { log(`  ✗ dropped (duplicate): ${q}`); continue; }
+    if (existing.has(key) || batch.has(key)) { log('Dropped: duplicate'); continue; }
     batch.add(key);
     kept.push({ min, q });
     if (kept.length >= CARDS_PER_RUN) break;
@@ -207,43 +195,31 @@ function validate(proposed, level, existing) {
   return kept;
 }
 
-async function main() {
-  const args = process.argv.slice(2);
-  const dryRun = args.includes('--dry-run');
-  const forced = (args.find(a => a.startsWith('--level=')) || '').split('=')[1];
-
-  const level = forced || ROTATION[new Date().getUTCDay()];
-  if (!LEVELS[level]) throw new Error(`unknown level "${level}" (expected one of: ${Object.keys(LEVELS).join(', ')})`);
-
-  const cards = readCards();
-  if (!Array.isArray(cards[level])) cards[level] = [];   // adds a new level key (e.g. roast) without touching the rest
-  const existing = existingQuestions(cards);
-
-  log(`Level tonight: ${LEVELS[level].name} (${cards[level].length} nightly cards so far, ${existing.size} questions already in play)`);
-
-  if (dryRun) {
-    log(`DRY RUN — would ask ${MODEL} for ${CARDS_PER_RUN} ${LEVELS[level].name} cards with min in {${LEVELS[level].mins.join(', ')}}, then append to ${CARDS_PATH}. No API call made, no files written.`);
-    return;
-  }
-  if (!process.env.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY is not set');
-
-  const proposed = await askForCards(level, cards, existing);
-  const kept = validate(proposed, level, existing);
-
-  if (!kept.length) {
-    log('No usable cards this run — leaving the file untouched.');
-    return;
-  }
-
-  cards[level].push(...kept);
-  cards._updated = new Date().toISOString().split('T')[0];
-  fs.writeFileSync(CARDS_PATH, JSON.stringify(cards, null, 2) + '\n');
-
-  for (const c of kept) log(`  ✓ ${LEVELS[level].name} ${c.min}+ — ${c.q}`);
-  log(`Appended ${kept.length} card(s) to ${CARDS_PATH}.`);
+async function main({args=process.argv.slice(2),generate=askForCards,now=new Date()}={}) {
+  const dryRun=args.includes('--dry-run');
+  if(args.some(a=>a!=='--dry-run'&&!a.startsWith('--level=')))throw new Error('Unknown argument');
+  const forced=(args.find(a=>a.startsWith('--level='))||'').split('=')[1];
+  const level=forced||ROTATION[now.getUTCDay()];
+  if(!Object.hasOwn(LEVELS,level))throw new Error('Unknown level');
+  const cards=readCards();
+  const existing=existingQuestions(cards);
+  log(`Level: ${LEVELS[level].name}; ${existing.size} existing questions.`);
+  if(dryRun){log('DRY RUN — review-only draft planned. No API call or file write.');return {dryRun:true};}
+  // The real provider path remains owner-controlled; synthetic tests pass a stub.
+  if(generate===askForCards&&!process.env.ANTHROPIC_API_KEY)throw new Error('ANTHROPIC_API_KEY is not set');
+  const kept=validate(await generate(level,cards,existing),level,existing);
+  const output={
+    schema:1,kind:'campfire-editorial-draft',generatedAt:now.toISOString(),
+    level,sourceCommit:process.env.GITHUB_SHA||null,
+    status:kept.length?'awaiting-human-review':'no-candidates',
+    humanApprovalRequired:true,publicationAuthorized:false,
+    reviewChecklist:['Check each card against the youngest permitted age','Reject unsafe, coercive, humiliating, sensitive or inappropriate prompts','Check duplicates and clarity against the published deck','Approve an explicit separate publication diff'],
+    cards:kept
+  };
+  fs.mkdirSync(path.dirname(OUTPUT_PATH),{recursive:true});
+  fs.writeFileSync(OUTPUT_PATH,JSON.stringify(output,null,2)+'\n',{flag:'wx'});
+  log(`Saved ${kept.length} candidate(s) to local review artifact; nothing published.`);
+  return output;
 }
-
-main().catch(err => {
-  log(`FAILED: ${err.message}`);
-  process.exit(1);
-});
+module.exports={main,validate,existingQuestions,readCards,LEVELS,OUTPUT_PATH};
+if(require.main===module)main().catch(err=>{log('FAILED: '+err.message);process.exitCode=1;});
